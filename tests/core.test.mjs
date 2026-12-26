@@ -12,7 +12,7 @@ import {
   syllables, inflections, highlightTerm, blankTerm, cambridgeUrl, oxfordUrl, fixUS, isFormula, jsonRepair,
   parseDictApi, parseGoogle, defFromLookup, enFromLookup, posFromLookup,
   normalizeCard, cardState, isDue, strength, gradeCard,
-  packProgress, unpackProgress, mergeP, mergeSnaps, estimateDocBytes, checkFirestoreBudget, pruneSnapshotHistory,
+  packProgress, unpackProgress, mergeP, mergeSnaps, normalizeLegacyBackup, parseAndMergeBackup, estimateDocBytes, checkFirestoreBudget, pruneSnapshotHistory,
   addDays, fmtDay, vnToday, isValidDayKey, mondayOfWeek, resolveLessonCycle, buildRollingSchedule, computeCycleReviews,
   scorePron, diffChars, normalizePhoneme, extractWeakPhonemes, mergePhonemeStats, topWeakPhonemes,
   cardsMatchingPhoneme, shadowingTips, evaluateTask2Sentence,
@@ -434,6 +434,88 @@ describe('P2 Vocab bank, Service Worker, Firestore rules & Manifest integrity', 
     assert.ok(appJs.includes('URL.revokeObjectURL'));
     assert.ok(appJs.includes("addEventListener('beforeunload'"));
     assert.match(html, /serviceWorker\.register\(["']\.\/sw\.js["']/);
+
+    // Single unified importBackup/exportBackup definitions (no shadowed duplicate, no temporary STORE_KEY overwrite)
+    assert.equal((appJs.match(/^\s*importBackup\s*\(/gm) || []).length, 1);
+    assert.equal((appJs.match(/^\s*exportBackup\s*\(/gm) || []).length, 1);
+    assert.equal(appJs.includes('localStorage.setItem(STORE_KEY,JSON.stringify(obj))'), false);
+  });
+
+  it('parseAndMergeBackup handles legacy, STORE5 and malformed files cleanly without overwriting newer progress', () => {
+    const newerCard = normalizeCard({ id: 'card-vn', term: 'bền vững', definition: '[adj] bền vững lâu dài' });
+    gradeCard(newerCard, true, 2_000_000_000);
+    gradeCard(newerCard, true, 2_000_100_000);
+    const currentSnap = {
+      v: 5,
+      updatedAt: 2_000_200_000,
+      owner: 'owner-uid',
+      mine: [{ id: 'set-mine', title: 'Bộ Tiếng Việt', updatedAt: 2_000_200_000, cards: [newerCard] }],
+      progress: { 'preset-1': packProgress(newerCard) },
+      presetMeta: {},
+      dailyDev: { 'dev-a': { '2026-12-26': { r: 5, ok: 5, bad: 0, nw: 2, pron: 0, pronSum: 0 } } },
+      prefs: { accent: 'uk', lessonSteps: { '2026-12-26': { s1: true } } },
+      deleted: {},
+      presetResetAt: 0
+    };
+
+    // 1. Malformed JSON / wrong shape / corrupted nested STORE5 fields rejected cleanly without throwing
+    assert.equal(parseAndMergeBackup('{broken', currentSnap, 'dev-legacy').ok, false);
+    assert.equal(parseAndMergeBackup(JSON.stringify({ hello: 'world' }), currentSnap, 'dev-legacy').ok, false);
+    assert.equal(parseAndMergeBackup(JSON.stringify({ v: 5, mine: 'bad', progress: {} }), currentSnap, 'dev-legacy').ok, false);
+    assert.equal(parseAndMergeBackup(JSON.stringify({ v: 5, mine: [null], progress: {} }), currentSnap, 'dev-legacy').ok, false);
+    assert.equal(parseAndMergeBackup(JSON.stringify({ v: 5, mine: [], progress: 'bad' }), currentSnap, 'dev-legacy').ok, false);
+
+    // 2. Legacy pre-v5 backup with Vietnamese diacritics, older card progress on shared set, plus separate legacy set
+    const olderCard = normalizeCard({ id: 'card-vn', term: 'bền vững', definition: '[adj] bền vững' });
+    gradeCard(olderCard, true, 1_500_000_000);
+    const extraLegacyCard = normalizeCard({ id: 'card-extra', term: 'phát triển', definition: '[v] phát triển' });
+    gradeCard(extraLegacyCard, true, 1_800_000_000);
+    const legacyJson = JSON.stringify({
+      updatedAt: 1_800_000_000,
+      sets: [
+        { id: 'set-mine', preset: false, title: 'Bộ Tiếng Việt', updatedAt: 1_500_000_000, cards: [olderCard] },
+        { id: 'set-legacy-only', preset: false, title: 'Bộ Đọc Hiểu Cũ', updatedAt: 1_800_000_000, cards: [extraLegacyCard] },
+        { id: 'preset-a1', preset: true, bestMatchTime: 18, cards: [{ ...extraLegacyCard, id: 'preset-2' }] }
+      ],
+      daily: { '2026-12-26': { r: 3, ok: 3, bad: 0, nw: 1, pron: 0, pronSum: 0 } },
+      prefs: { accent: 'us', lessonSteps: { '2026-12-25': { s2: true } } }
+    });
+    const resLegacy = parseAndMergeBackup(legacyJson, currentSnap, 'dev-legacy');
+    assert.equal(resLegacy.ok, true);
+    assert.equal(resLegacy.kind, 'legacy');
+    assert.equal(resLegacy.merged.owner, 'owner-uid');
+    assert.equal(resLegacy.merged.prefs.accent, 'uk'); // older prefs did not overwrite newer prefs
+    assert.equal(resLegacy.merged.prefs.lessonSteps['2026-12-26'].s1, true);
+    assert.equal(resLegacy.merged.prefs.lessonSteps['2026-12-25'].s2, true);
+    assert.equal(resLegacy.merged.dailyDev['dev-a']['2026-12-26'].r, 5); // current device daily preserved
+    assert.equal(resLegacy.merged.dailyDev['dev-legacy']['2026-12-26'].r, 3); // legacy daily isolated for additive dayStat
+    assert.equal(resLegacy.merged.presetMeta['preset-a1'].bm, 18);
+    assert.ok(resLegacy.merged.progress['preset-2']);
+    const mergedMine = resLegacy.merged.mine.find(s => s.id === 'set-mine');
+    assert.equal(mergedMine.title, 'Bộ Tiếng Việt');
+    assert.equal(mergedMine.cards.find(c => c.id === 'card-vn').srs.box, 2); // newer SRS preserved
+    const importedLegacySet = resLegacy.merged.mine.find(s => s.id === 'set-legacy-only');
+    assert.equal(importedLegacySet.title, 'Bộ Đọc Hiểu Cũ');
+    assert.equal(importedLegacySet.cards[0].term, 'phát triển');
+
+    // 3. STORE5 backup with newer prefs does NOT wipe newer SRS progress on another card
+    const v5Backup = JSON.stringify({
+      v: 5,
+      updatedAt: 2_500_000_000,
+      owner: 'other-user',
+      mine: [],
+      progress: { 'preset-1': [1, 1_000_000, 1, 1, 0, 1_000_000, 0, 0, 0, 0] },
+      presetMeta: {},
+      dailyDev: {},
+      prefs: { accent: 'us' },
+      deleted: {},
+      presetResetAt: 0
+    });
+    const resV5 = parseAndMergeBackup(v5Backup, currentSnap, 'dev-a');
+    assert.equal(resV5.ok, true);
+    assert.equal(resV5.kind, 'v5');
+    assert.equal(resV5.merged.owner, 'owner-uid'); // active owner kept
+    assert.equal(resV5.merged.progress['preset-1'][0], 2); // newer SRS box=2 kept despite older progress in newer-prefs backup
   });
 
   it('sw.js, firestore.rules & manifest.webmanifest are valid and complete', () => {

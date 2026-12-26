@@ -8,6 +8,7 @@ import {
   fixUrl, parseDictApi, parseGoogle, defFromLookup, enFromLookup, posFromLookup,
   statusToSrs, normalizeCard, cardState, isDue, strength, gradeCard,
   packProgress, unpackProgress, mergeP, mergeCardLists, mergeCounters, mergeSnaps,
+  normalizeLegacyBackup, parseAndMergeBackup,
   estimateDocBytes, checkFirestoreBudget, pruneSnapshotHistory,
   pad2, dayKey, parseDay, addDays, WD, fmtDay, vnToday, isValidDayKey, mondayOfWeek,
   resolveLessonCycle, buildRollingSchedule, computeCycleReviews,
@@ -472,20 +473,7 @@ const app={
  },
  confirmResetPresets(){this.confirm('Khôi phục bộ từ có sẵn?','Các bộ A1→C2 sẽ trở về nội dung gốc và mất tiến độ học của các bộ đó. Học phần của bạn được giữ nguyên.',()=>{const fresh=buildPresetSets();this.data.sets=this.sets.filter(s=>!s.preset).concat(fresh);this.data.presetResetAt=Date.now();this.persist();this.renderLibrary();this.toast('Đã khôi phục bộ từ có sẵn','success');});},
 
- /* ---------- Backup ---------- */
- exportBackup(){this.persist(false);const blob=new Blob([JSON.stringify(this.snapshot())],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=`linhlam-sao-luu-${dayKey()}.json`;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000);this.toast('Đã tải file sao lưu. Mở app trên thiết bị khác → Khôi phục.','success');},
- importBackup(e){const f=e.target.files&&e.target.files[0];e.target.value='';if(!f)return;f.text().then(t=>{let obj;try{obj=JSON.parse(t);}catch(x){return this.toast('File không hợp lệ','error');}const isSnap=obj&&obj.v===5&&(Array.isArray(obj.mine)||obj.progress||obj.prefs);if(!obj||(!isSnap&&!Array.isArray(obj.sets)))return this.toast('File không phải bản sao lưu Linh&Lâm','error');
-  this.confirm('Khôi phục từ bản sao lưu?','Dữ liệu hiện tại trên thiết bị này sẽ được thay bằng bản sao lưu.',()=>{
-   if(isSnap){
-    this.data=this.restore(obj);
-   }else{
-    const cleanDailyDev=obj.dailyDev&&typeof obj.dailyDev==='object'?obj.dailyDev:{};
-    const dailyOnly=Object.keys(cleanDailyDev).length?{}:(obj.daily&&typeof obj.daily==='object'?obj.daily:{});
-    this.data={version:5,sets:(obj.sets||[]).map(s=>({...s,cards:(s.cards||[]).map(normalizeCard)})),daily:dailyOnly,dailyDev:cleanDailyDev,prefs:obj.prefs&&typeof obj.prefs==='object'?obj.prefs:{},deleted:obj.deleted&&typeof obj.deleted==='object'?obj.deleted:{},presetResetAt:Number(obj.presetResetAt)||0,updatedAt:Date.now(),owner:obj.owner||null};
-    this.data=this.restore(this.snapshot());
-   }
-   this.persist(true);this.go('library');this.toast('Đã khôi phục dữ liệu','success');
-  });});},
+ /* ---------- Backup (định nghĩa duy nhất tại khối STORE5 bên dưới) ---------- */
 
  /* ---------- Study shell ---------- */
  MODES:[['flashcards','fa-clone','Thẻ ghi nhớ'],['cloze','fa-puzzle-piece','Đục lỗ'],['quiz','fa-language','Đoán từ'],['speak','fa-microphone','Phát âm AI'],['scramble','fa-spell-check','Đảo chữ'],['match','fa-bolt','Ghép nhanh'],['list','fa-table-list','Bảng từ']],
@@ -1804,13 +1792,15 @@ Object.assign(app,{
   LEGACY_LOAD.call(this);this.data.dailyDev={};this.data.deleted={};this.data.updatedAt=Date.now();this.persist(false);
  },
  persist(changed=true){
-  if(!this.data)return;
+  if(!this.data)return false;
   clearTimeout(this._saveT);this._saveT=null;
   const shouldSync=changed!==false||this._dirty;
   if(shouldSync)this.data.updatedAt=Date.now();
   this._dirty=false;
-  try{localStorage.setItem(STORE5,JSON.stringify(this.snapshot()));}catch(e){if(!this._quotaWarned){this._quotaWarned=true;this.toast('Bộ nhớ trình duyệt đầy — hãy đăng nhập để lưu lên tài khoản','error');}}
+  let saved=true;
+  try{localStorage.setItem(STORE5,JSON.stringify(this.snapshot()));}catch(e){saved=false;if(!this._quotaWarned){this._quotaWarned=true;this.toast('Bộ nhớ trình duyệt đầy — chưa lưu được cục bộ, hãy bấm Sao lưu để xuất bản sao hoặc đăng nhập tài khoản','error');}}
   if(shouldSync)this.queueSync();
+  return saved;
  },
  pruneOldHistory(){
   const before=checkFirestoreBudget(this.snapshot());
@@ -2040,11 +2030,19 @@ Object.assign(app,{
   return new Promise((res,rej)=>{const sc=document.createElement('script');sc.src=url;sc.onload=()=>res();sc.onerror=()=>rej(new Error('Không tải được thư viện đọc file — kiểm tra mạng'));document.head.appendChild(sc);});
  },
  exportBackup(){this.persist(false);const blob=new Blob([JSON.stringify(this.snapshot())],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=`linhlam-sao-luu-${dayKey()}.json`;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000);this.toast(this.user?'Đã tải bản sao lưu (tiến độ vẫn tự đồng bộ theo tài khoản)':'Đã tải file sao lưu','success');},
- importBackup(e){const f=e.target.files&&e.target.files[0];e.target.value='';if(!f)return;f.text().then(t=>{let obj;try{obj=JSON.parse(t);}catch(x){return this.toast('File không hợp lệ','error');}
-  const ok=obj&&(obj.v===5||Array.isArray(obj.sets));if(!ok)return this.toast('File không phải bản sao lưu Linh&Lâm','error');
-  this.confirm('Khôi phục từ bản sao lưu?','Tiến độ trong file sẽ được gộp với tiến độ hiện tại (giữ kết quả mới nhất của từng từ).',()=>{
-   let snap;if(obj.v===5)snap=obj;else{const keep=localStorage.getItem(STORE_KEY);localStorage.setItem(STORE_KEY,JSON.stringify(obj));const cur=this.data;LEGACY_LOAD.call(this);snap=this.snapshot();this.data=cur;if(keep)localStorage.setItem(STORE_KEY,keep);else localStorage.removeItem(STORE_KEY);}
-   const m=mergeSnaps(this.snapshot(),snap);m.owner=this.data.owner;this.data=this.restore(m);this.persist();this.go('library');this.toast('Đã khôi phục và gộp dữ liệu','success');});});},
+ importBackup(e){const f=e.target.files&&e.target.files[0];e.target.value='';if(!f)return;f.text().then(t=>{
+  const preview=parseAndMergeBackup(t,this.snapshot(),'dev-legacy');
+  if(!preview.ok)return this.toast(preview.error,'error');
+  const note=`File gồm ${preview.summary.incomingSets} học phần tự tạo và ${preview.summary.incomingProgress} mục tiến độ. Tiến độ sẽ được gộp (giữ kết quả mới nhất của từng từ).`;
+  this.confirm('Khôi phục từ bản sao lưu?',note,()=>{
+   const res=parseAndMergeBackup(t,this.snapshot(),'dev-legacy');
+   if(!res.ok)return this.toast(res.error,'error');
+   this.data=this.restore(res.merged);
+   const saved=this.persist(true);
+   this.go('library');
+   if(saved)this.toast('Đã khôi phục và gộp dữ liệu','success');
+   else this.toast('Đã nạp tạm dữ liệu nhưng bộ nhớ trình duyệt đầy — chưa lưu được, hãy bấm Sao lưu để xuất bản sao','error');
+  });}).catch(()=>this.toast('Không đọc được file sao lưu','error'));},
  /* ---------- Bảng từ: thêm thao tác cho từng từ ---------- */
  renderList(){
   const s=this.getCurrentSet();

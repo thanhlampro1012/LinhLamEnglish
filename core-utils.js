@@ -552,6 +552,111 @@ export function mergeSnaps(a, b) {
   return out;
 }
 
+/** Convert a legacy pre-v5 backup payload ({ sets: [...] }) into a v5 snapshot purely in memory (no localStorage temp writes). */
+export function normalizeLegacyBackup(obj, deviceId = 'dev-legacy') {
+  const sets = Array.isArray(obj?.sets) ? obj.sets : [];
+  const progress = {};
+  const presetMeta = {};
+  const mine = [];
+  for (const rawSet of sets) {
+    if (!rawSet || typeof rawSet !== 'object') continue;
+    const cards = Array.isArray(rawSet.cards) ? rawSet.cards.map(normalizeCard) : [];
+    if (rawSet.preset) {
+      const m = {};
+      if (rawSet.bestMatchTime) m.bm = rawSet.bestMatchTime;
+      if (rawSet.edited) {
+        m.cards = cards;
+        m.t = Number(rawSet.updatedAt) || 0;
+      }
+      if (Object.keys(m).length) presetMeta[rawSet.id] = m;
+      for (const c of cards) {
+        if (c.srs.seen || c.pron.tries || c.srs.last) progress[c.id] = packProgress(c);
+      }
+    } else {
+      mine.push({ ...rawSet, preset: false, cards });
+    }
+  }
+  const hasDailyDev = obj?.dailyDev && typeof obj.dailyDev === 'object' && Object.keys(obj.dailyDev).length > 0;
+  const dailyDev = hasDailyDev
+    ? obj.dailyDev
+    : (obj?.daily && typeof obj.daily === 'object' ? { [deviceId]: obj.daily } : {});
+  return {
+    v: 5,
+    updatedAt: Number(obj?.updatedAt) || 0,
+    owner: obj?.owner || null,
+    mine,
+    progress,
+    presetMeta,
+    dailyDev,
+    prefs: obj?.prefs && typeof obj.prefs === 'object' ? obj.prefs : {},
+    deleted: obj?.deleted && typeof obj.deleted === 'object' ? obj.deleted : {},
+    presetResetAt: Number(obj?.presetResetAt) || 0
+  };
+}
+
+/** Parse and merge a STORE5 or legacy backup JSON string with the active snapshot without mutating inputs on error. */
+export function parseAndMergeBackup(rawText, currentSnap, legacyDeviceId = 'dev-legacy') {
+  const isPlainObj = v => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+  let obj;
+  try {
+    obj = JSON.parse(String(rawText ?? ''));
+  } catch {
+    return { ok: false, error: 'File không hợp lệ' };
+  }
+  if (!isPlainObj(obj)) {
+    return { ok: false, error: 'File không phải bản sao lưu Linh&Lâm' };
+  }
+  const isSnap = obj.v === 5 && (Array.isArray(obj.mine) || isPlainObj(obj.progress) || isPlainObj(obj.prefs));
+  const isLegacy = Array.isArray(obj.sets);
+  if (!isSnap && !isLegacy) {
+    return { ok: false, error: 'File không phải bản sao lưu Linh&Lâm' };
+  }
+  if (isSnap) {
+    if (obj.mine !== undefined && (!Array.isArray(obj.mine) || obj.mine.some(s => !isPlainObj(s) || typeof s.id !== 'string'))) {
+      return { ok: false, error: 'File sao lưu bị hỏng (danh sách học phần không hợp lệ)' };
+    }
+    if (obj.progress !== undefined && !isPlainObj(obj.progress)) {
+      return { ok: false, error: 'File sao lưu bị hỏng (tiến độ không hợp lệ)' };
+    }
+    if (obj.prefs !== undefined && !isPlainObj(obj.prefs)) {
+      return { ok: false, error: 'File sao lưu bị hỏng (cài đặt không hợp lệ)' };
+    }
+    if (obj.dailyDev !== undefined && !isPlainObj(obj.dailyDev)) {
+      return { ok: false, error: 'File sao lưu bị hỏng (thống kê ngày không hợp lệ)' };
+    }
+    if (obj.deleted !== undefined && !isPlainObj(obj.deleted)) {
+      return { ok: false, error: 'File sao lưu bị hỏng (danh sách xóa không hợp lệ)' };
+    }
+    if (obj.presetMeta !== undefined && !isPlainObj(obj.presetMeta)) {
+      return { ok: false, error: 'File sao lưu bị hỏng (dữ liệu bộ có sẵn không hợp lệ)' };
+    }
+  }
+  try {
+    const safeCurrent = currentSnap ? JSON.parse(JSON.stringify(currentSnap)) : null;
+    const incoming = isSnap
+      ? {
+          v: 5,
+          updatedAt: Number(obj.updatedAt) || 0,
+          owner: obj.owner || null,
+          mine: (obj.mine || []).map(s => ({ ...s, preset: false, cards: Array.isArray(s.cards) ? s.cards.map(normalizeCard) : [] })),
+          progress: obj.progress || {},
+          presetMeta: obj.presetMeta || {},
+          dailyDev: obj.dailyDev || {},
+          prefs: obj.prefs || {},
+          deleted: obj.deleted || {},
+          presetResetAt: Number(obj.presetResetAt) || 0
+        }
+      : normalizeLegacyBackup(obj, legacyDeviceId);
+    const merged = mergeSnaps(safeCurrent, incoming);
+    merged.owner = safeCurrent?.owner || null;
+    const incomingSets = (incoming.mine || []).length;
+    const incomingProgress = Object.keys(incoming.progress || {}).length;
+    return { ok: true, kind: isSnap ? 'v5' : 'legacy', merged, summary: { incomingSets, incomingProgress } };
+  } catch {
+    return { ok: false, error: 'File sao lưu bị hỏng hoặc không tương thích' };
+  }
+}
+
 export function estimateDocBytes(strOrObj) {
   const s = typeof strOrObj === 'string' ? strOrObj : JSON.stringify(strOrObj || {});
   if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(s).length;
