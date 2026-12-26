@@ -1,0 +1,33 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isOwner(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    function isValidUserPayload(data) {
+      return data.keys().hasOnly(['blob', 'updatedAt', 'by', 'email', 'v'])
+        && data.blob is string
+        && data.blob.size() > 0
+        && data.blob.size() <= 960000
+        && (data.updatedAt is int || data.updatedAt is float)
+        && data.by is string
+        && data.by.size() > 0
+        && data.by.size() <= 128
+        && data.email is string
+        && data.email.size() <= 320
+        && data.v is int
+        && data.v >= 5
+        && data.v <= 10;
+    }
+
+    match /users/{uid} {
+      allow read, delete: if isOwner(uid);
+      allow create, update: if isOwner(uid) && isValidUserPayload(request.resource.data);
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
